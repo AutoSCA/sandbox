@@ -318,6 +318,287 @@ function parseTrivy(json) {
     return findings;
 }
 
+function normalizeEcosystemFamily(eco) {
+    const v = String(eco ?? '').toLowerCase();
+    if (v.includes('npm') || v.includes('yarn') || v.includes('pnpm') || v.includes('node') || v.includes('javascript')) return 'npm';
+    if (v.includes('pypi') || v.includes('pip') || v.includes('poetry') || v.includes('python') || v.includes('uv') || v.includes('conda')) return 'pypi';
+    if (v === 'go' || v.includes('golang') || v.includes('gomod') || v.includes('go-module') || v.includes('gobinary')) return 'go';
+    if (v.includes('maven') || v.includes('gradle') || v.includes('java') || v.includes('pom') || v.includes('jar') || v.includes('sbt') || v.includes('scala') || v.includes('groovy')) return 'maven';
+    if (v.includes('cargo') || v.includes('crates') || v.includes('rust')) return 'cargo';
+    if (v.includes('gem') || v.includes('bundler') || v.includes('ruby')) return 'rubygems';
+    if (v.includes('composer') || v.includes('packagist') || v.includes('php')) return 'composer';
+    if (v.includes('nuget') || v.includes('dotnet') || v.includes('csharp')) return 'nuget';
+    if (v === 'pub' || v.includes('dart') || v.includes('flutter')) return 'pub';
+    if (v.includes('swift') || v.includes('cocoapods') || v.includes('xcode')) return 'swift';
+    if (v.includes('conan') || v === 'cpp' || v === 'c++') return 'conan';
+    if (v === 'mix' || v === 'hex' || v.includes('elixir') || v.includes('erlang')) return 'hex';
+    return v || 'unknown';
+}
+
+function bfsShortestPkgChain(edges, startIds, targetIds) {
+    if (startIds.length === 0 || targetIds.size === 0) return null;
+    const queue = [];
+    const visited = new Set();
+
+    for (const id of startIds) {
+        if (targetIds.has(id)) return [id];
+        if (!visited.has(id)) {
+            visited.add(id);
+            queue.push([id]);
+        }
+    }
+
+    while (queue.length > 0) {
+        const pathArr = queue.shift();
+        const curr = pathArr[pathArr.length - 1];
+        const nextList = edges.get(curr);
+        if (!nextList) continue;
+
+        for (const next of nextList) {
+            if (targetIds.has(next)) {
+                return [...pathArr, next];
+            }
+            if (!visited.has(next) && pathArr.length < 8) {
+                visited.add(next);
+                queue.push([...pathArr, next]);
+            }
+        }
+    }
+    return null;
+}
+
+function findReachableRoots(reverseEdges, targetIds, rootIdSet) {
+    const roots = new Set();
+    const queue = [];
+    const visited = new Set();
+
+    for (const tid of targetIds) {
+        visited.add(tid);
+        queue.push(tid);
+    }
+
+    while (queue.length > 0) {
+        const curr = queue.shift();
+        const parents = reverseEdges.get(curr);
+        if (!parents) continue;
+        for (const p of parents) {
+            if (rootIdSet.has(p)) {
+                roots.add(p);
+            }
+            if (!visited.has(p)) {
+                visited.add(p);
+                queue.push(p);
+            }
+        }
+    }
+    return roots;
+}
+
+function canonicalPkgName(name, ecoFamily) {
+    const lower = String(name ?? '').trim().toLowerCase();
+    if (ecoFamily === 'pypi') {
+        return lower.replace(/[-_.]+/g, '-');
+    }
+    return lower;
+}
+
+// Trivy Results[].Packages[] 에서 언어 무관 전체 의존성 그래프 인덱스 구축
+function buildTrivyDependencyIndex(trivyJson) {
+    const graphs = [];
+
+    for (const result of trivyJson?.Results ?? []) {
+        const pkgs = Array.isArray(result.Packages) ? result.Packages : [];
+        if (pkgs.length === 0) continue;
+
+        const ecoFamily = normalizeEcosystemFamily(result.Type);
+        const pkgById = new Map();
+        const idsByNameVersion = new Map();
+        const idsByName = new Map();
+        const edges = new Map();
+        const reverseEdges = new Map();
+        let hasDependsOnEdges = false;
+
+        for (const pkg of pkgs) {
+            const name = String(pkg?.Name ?? '').trim();
+            const version = String(pkg?.Version ?? '').trim();
+            if (!name) continue;
+            const id = String(pkg?.ID || `${name}@${version}`).trim();
+
+            pkgById.set(id, {
+                id,
+                name,
+                version,
+                relationship: String(pkg?.Relationship ?? '').toLowerCase(),
+                indirect: Boolean(pkg?.Indirect),
+                dev: Boolean(pkg?.Dev),
+                dependsOn: Array.isArray(pkg?.DependsOn) ? pkg.DependsOn : []
+            });
+
+            const canonName = canonicalPkgName(name, ecoFamily);
+            const nvKey = `${canonName}@${version}`;
+            if (!idsByNameVersion.has(nvKey)) idsByNameVersion.set(nvKey, []);
+            idsByNameVersion.get(nvKey).push(id);
+
+            const nKey = canonName;
+            if (!idsByName.has(nKey)) idsByName.set(nKey, []);
+            idsByName.get(nKey).push(id);
+        }
+
+        const rootWorkspaceChildren = new Set();
+        for (const pkg of pkgById.values()) {
+            const rel = pkg.relationship;
+            const isRootNode = rel === 'root' || rel === 'workspace';
+            if (pkg.dependsOn.length > 0) {
+                hasDependsOnEdges = true;
+                for (const childId of pkg.dependsOn) {
+                    if (!pkgById.has(childId) || childId === pkg.id) continue;
+                    if (isRootNode) {
+                        rootWorkspaceChildren.add(childId);
+                        continue;
+                    }
+                    if (!edges.has(pkg.id)) edges.set(pkg.id, []);
+                    edges.get(pkg.id).push(childId);
+                    if (!reverseEdges.has(childId)) reverseEdges.set(childId, []);
+                    reverseEdges.get(childId).push(pkg.id);
+                }
+            }
+        }
+
+        const runtimeDirectIds = [];
+        const devDirectIds = [];
+        for (const pkg of pkgById.values()) {
+            const rel = pkg.relationship;
+            if (rel === 'root' || rel === 'workspace') continue;
+            const isDirect =
+                rel === 'direct' ||
+                rootWorkspaceChildren.has(pkg.id) ||
+                (!pkg.indirect && rel !== 'indirect' && (!hasDependsOnEdges || !reverseEdges.has(pkg.id)));
+            if (!isDirect) continue;
+            if (pkg.dev) devDirectIds.push(pkg.id);
+            else runtimeDirectIds.push(pkg.id);
+        }
+
+        graphs.push({
+            ecoFamily,
+            pkgById,
+            idsByNameVersion,
+            idsByName,
+            edges,
+            reverseEdges,
+            runtimeDirectIds,
+            runtimeDirectSet: new Set(runtimeDirectIds),
+            devDirectIds,
+            hasDependsOnEdges
+        });
+    }
+
+    return graphs;
+}
+
+function resolveDependencyFromTrivy(graphs, vuln) {
+    if (!Array.isArray(graphs) || graphs.length === 0) return null;
+
+    const pkgName = String(vuln?.package?.name ?? '').trim();
+    const pkgVersion = String(vuln?.package?.version ?? '').trim();
+    const ecoFamily = normalizeEcosystemFamily(vuln?.package?.ecosystem);
+    if (!pkgName) return null;
+
+    const canonName = canonicalPkgName(pkgName, ecoFamily);
+    const nvKey = `${canonName}@${pkgVersion}`;
+    const nKey = canonName;
+    const versionSuffix = pkgVersion ? `@${pkgVersion}` : '';
+
+    let bestRuntime = null;
+    let bestDev = null;
+    let fallbackEntry = null;
+    const runtimeRootParents = new Set();
+
+    for (const g of graphs) {
+        if (ecoFamily !== 'unknown' && g.ecoFamily !== 'unknown' && g.ecoFamily !== ecoFamily) {
+            continue;
+        }
+        const matchedIds = g.idsByNameVersion.get(nvKey) ?? g.idsByName.get(nKey);
+        if (!matchedIds || matchedIds.length === 0) continue;
+
+        const targetSet = new Set(matchedIds);
+        const rtChainIds = bfsShortestPkgChain(g.edges, g.runtimeDirectIds, targetSet);
+        if (rtChainIds) {
+            const names = rtChainIds.map((id) => g.pkgById.get(id)?.name ?? id);
+            if (!bestRuntime || names.length < bestRuntime.names.length) {
+                bestRuntime = { names, isDirect: names.length === 1 };
+            }
+            if (names.length > 1) {
+                const parentIds = findReachableRoots(g.reverseEdges, targetSet, g.runtimeDirectSet);
+                for (const pid of parentIds) {
+                    const pName = g.pkgById.get(pid)?.name;
+                    if (pName && canonicalPkgName(pName, g.ecoFamily) !== nKey) {
+                        runtimeRootParents.add(pName);
+                    }
+                }
+                if (names[0] && canonicalPkgName(names[0], g.ecoFamily) !== nKey) {
+                    runtimeRootParents.add(names[0]);
+                }
+            }
+            continue;
+        }
+
+        const devChainIds = bfsShortestPkgChain(g.edges, g.devDirectIds, targetSet);
+        if (devChainIds) {
+            const names = devChainIds.map((id) => g.pkgById.get(id)?.name ?? id);
+            if (!bestDev || names.length < bestDev.names.length) {
+                bestDev = { names, isDirect: names.length === 1 };
+            }
+            continue;
+        }
+
+        const sample = g.pkgById.get(matchedIds[0]);
+        if (sample && !fallbackEntry) {
+            fallbackEntry = {
+                pkg: sample,
+                hasDependsOnEdges: g.hasDependsOnEdges
+            };
+        }
+    }
+
+    if (bestRuntime) {
+        const formatted = [...bestRuntime.names];
+        formatted[formatted.length - 1] = `${formatted[formatted.length - 1]}${versionSuffix}`;
+        return {
+            chain: `project -> ${formatted.join(' -> ')}`,
+            isDirect: bestRuntime.isDirect,
+            devOnly: false,
+            runtimeRootParents: [...runtimeRootParents]
+        };
+    }
+
+    if (bestDev) {
+        const formatted = [...bestDev.names];
+        formatted[formatted.length - 1] = `${formatted[formatted.length - 1]}${versionSuffix}`;
+        return {
+            chain: `project (devDependencies) -> ${formatted.join(' -> ')}`,
+            isDirect: bestDev.isDirect,
+            devOnly: true,
+            runtimeRootParents: []
+        };
+    }
+
+    if (fallbackEntry) {
+        const { pkg, hasDependsOnEdges } = fallbackEntry;
+        const isIndirect = pkg.indirect || pkg.relationship === 'indirect';
+        return {
+            chain: pkg.dev
+                ? `project (devDependencies) -> ${isIndirect ? '... -> ' : ''}${pkgName}${versionSuffix}`
+                : `project -> ${isIndirect ? '... -> ' : ''}${pkgName}${versionSuffix}`,
+            isDirect: !isIndirect,
+            devOnly: pkg.dev,
+            runtimeRootParents: [],
+            ...(isIndirect || !hasDependsOnEdges ? { graphIncomplete: true } : {})
+        };
+    }
+
+    return null;
+}
+
 // 같은 패키지(이름+버전)에서 취약점 ID(CVE, GHSA 등)가 하나라도 겹치면 동일한 취약점으로 병합
 function mergeFindings(findings) {
     const merged = [];
@@ -420,6 +701,7 @@ export async function normalizeResult(osvPath, grypePath, trivyPath, savePath, t
         const findings = [];
         const inputs = {};
         let detectedTarget = target ?? null;
+        let trivyRawData = null;
 
         for (const tool of tools) {
             const { data, skipped } = await readJson(tool.path);
@@ -427,6 +709,10 @@ export async function normalizeResult(osvPath, grypePath, trivyPath, savePath, t
             if (skipped) {
                 inputs[tool.name] = { path: tool.path ?? null, used: false, reason: skipped };
                 continue;
+            }
+
+            if (tool.name === 'trivy') {
+                trivyRawData = data;
             }
 
             if (!detectedTarget) {
@@ -450,8 +736,14 @@ export async function normalizeResult(osvPath, grypePath, trivyPath, savePath, t
                 .filter((file) => !/^(?:[A-Za-z]:\/|\/)/.test(file))
         );
 
+        const trivyDepGraphs = trivyRawData ? buildTrivyDependencyIndex(trivyRawData) : [];
+
         const vulnerabilities = mergeFindings(findings)
-            .map((entry) => toVulnerability(entry, allRelativeFiles))
+            .map((entry) => {
+                const vuln = toVulnerability(entry, allRelativeFiles);
+                const dep = resolveDependencyFromTrivy(trivyDepGraphs, vuln);
+                return dep ? { ...vuln, dependency: dep } : vuln;
+            })
             .sort((a, b) =>
                 SEVERITY_ORDER.indexOf(b.severity) - SEVERITY_ORDER.indexOf(a.severity)
                 || (b.cvssScore ?? 0) - (a.cvssScore ?? 0)

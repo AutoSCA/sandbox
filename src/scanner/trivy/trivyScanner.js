@@ -18,9 +18,21 @@ export async function trivyScanner(targetPath) {
         // --exit-code 1: 취약점이 발견되면 exit code 1로 종료
         // --offline-scan: 원격 패키지 저장소(Maven Central 등) API 조회 없이 로컬 파일 기반으로 스캔 (취약점 DB 업데이트는 유지)
         const command = `"${scannerPath}" fs --scanners vuln --format json --exit-code 1 --timeout 15m --quiet --offline-scan "${targetPath}"`;
-        await execAsync(command, { maxBuffer: MAX_BUFFER });
+        const { stdout } = await execAsync(command, { maxBuffer: MAX_BUFFER });
 
-        // 취약점이 없는 경우
+        // 취약점이 없더라도 Packages 의존성 그래프를 보존해 OSV/Grype 단독 탐지 항목에서도 활용
+        if (stdout && stdout.trim()) {
+            try {
+                return {
+                    result: true,
+                    data: JSON.parse(stdout)
+                };
+            }
+            catch {
+                // JSON 파싱 불가 시 null 반환
+            }
+        }
+
         return {
             result: true,
             data: null
