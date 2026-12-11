@@ -1,5 +1,5 @@
 {
-  "name": "gachon-p-project-sca-sandbox-server",
+  "name": "autosca-scanner-server",
   "version": "1.0.0",
   "description": "",
   "main": "index.js",

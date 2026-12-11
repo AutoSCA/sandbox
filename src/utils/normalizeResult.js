@@ -690,7 +690,7 @@ function toVulnerability(entry, allRelativeFiles) {
 
 // 인자로 받은 경로의 결과 파일만 읽어서 하나의 정형화된 형식으로 합침 (경로가 없거나 파일이 없으면 건너뜀)
 // savePath 를 지정하면 정리된 결과를 해당 경로에 JSON 파일로 저장, target 은 점검 대상(URL 또는 경로)
-export async function normalizeResult(osvPath, grypePath, trivyPath, savePath, target) {
+export async function normalizeResult(osvPath, grypePath, trivyPath, savePath, target, generatedAtSec) {
     try {
         const tools = [
             { name: 'osv-scanner', path: osvPath, parse: parseOsv },
@@ -765,8 +765,12 @@ export async function normalizeResult(osvPath, grypePath, trivyPath, savePath, t
             vulnerabilities.map((vuln) => `${vuln.package.ecosystem}:${vuln.package.name}@${vuln.package.version}`)
         ).size;
 
+        const reportTimestampSec = (typeof generatedAtSec === 'number' && Number.isFinite(generatedAtSec) && generatedAtSec > 0)
+            ? Math.floor(generatedAtSec)
+            : Math.floor(Date.now() / 1000);
+
         const normalized = {
-            generatedAt: new Date().toISOString(),
+            generatedAt: reportTimestampSec,
             target: {
                 source: detectedTarget,
                 ecosystems,

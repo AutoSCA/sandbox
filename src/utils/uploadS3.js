@@ -1,13 +1,7 @@
-import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
-import dotenv from 'dotenv';
+import { PutObjectCommand } from '@aws-sdk/client-s3';
 import fs from 'fs/promises';
 import path from 'path';
-import { fileURLToPath } from 'url';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-dotenv.config({ path: path.resolve(__dirname, '../../.env'), quiet: true });
+import { config, getS3Client } from '../config.js';
 
 const CONTENT_TYPES = {
     '.pdf': 'application/pdf',
@@ -25,13 +19,10 @@ export async function uploadS3(filePath, s3Key) {
             throw new Error('업로드할 파일 경로가 비어있습니다.');
         }
 
-        const accessKeyId = process.env.AWS_ACCESS_KEY_ID?.trim();
-        const secretAccessKey = process.env.AWS_SECRET_ACCESS_KEY?.trim();
-        const region = process.env.AWS_REGION?.trim();
-        const bucket = process.env.S3_BUCKET?.trim();
-
-        if (!accessKeyId || !secretAccessKey || !region || !bucket) {
-            throw new Error('AWS S3 환경변수(AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION, S3_BUCKET)가 설정되지 않았습니다.');
+        const bucket = config.s3.bucket;
+        const region = config.aws.region;
+        if (!bucket) {
+            throw new Error('AWS S3 버킷명(S3_BUCKET)이 설정되지 않았습니다.');
         }
 
         const resolvedPath = path.resolve(filePath);
@@ -47,14 +38,7 @@ export async function uploadS3(filePath, s3Key) {
         const ext = path.extname(resolvedPath).toLowerCase();
         const contentType = CONTENT_TYPES[ext] ?? 'application/octet-stream';
 
-        const s3Client = new S3Client({
-            region,
-            credentials: {
-                accessKeyId,
-                secretAccessKey
-            }
-        });
-
+        const s3Client = getS3Client();
         await s3Client.send(new PutObjectCommand({
             Bucket: bucket,
             Key: key,
@@ -70,11 +54,9 @@ export async function uploadS3(filePath, s3Key) {
         };
     }
     catch (error) {
-        // S3 업로드 중 에러인 경우
         return {
             result: false,
             data: error.message
         };
     }
 }
-

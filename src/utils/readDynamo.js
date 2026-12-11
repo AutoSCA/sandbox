@@ -1,46 +1,57 @@
-import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, ScanCommand } from '@aws-sdk/lib-dynamodb';
-import dotenv from 'dotenv';
-import path from 'path';
-import { fileURLToPath } from 'url';
+import { ScanCommand } from '@aws-sdk/lib-dynamodb';
+import { config, getDocClient } from '../config.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-dotenv.config({ path: path.resolve(__dirname, '../../.env'), quiet: true });
-
-// DynamoDB 테이블에서 지정한 sandbox_status(기본값 0)인 행을 조회하여 반환 (all = true 이면 전체 배열 반환)
-export async function readDynamo(status = 0, all = false) {
+// DynamoDB 스캐너 테이블에서 지정한 scanner_status(단일 값 또는 배열)인 행을 조회하여 반환
+// all = true 이면 전체 배열(created_at 오름차순), false 이면 첫 번째 항목 반환
+export async function readDynamo(statuses = 0, all = false) {
     try {
-        const accessKeyId = process.env.AWS_ACCESS_KEY_ID?.trim();
-        const secretAccessKey = process.env.AWS_SECRET_ACCESS_KEY?.trim();
-        const region = process.env.AWS_REGION?.trim();
-        const tableName = process.env.DYNAMO_DB_TABLE_SANDBOX?.trim();
-
-        if (!accessKeyId || !secretAccessKey || !region || !tableName) {
-            throw new Error('AWS DynamoDB 환경변수(AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION, DYNAMO_DB_TABLE_SANDBOX)가 설정되지 않았습니다.');
+        const tableName = config.tables.scanner;
+        if (!tableName) {
+            throw new Error('DynamoDB 스캐너 테이블명(DYNAMO_DB_TABLE_SCANNER)이 설정되지 않았습니다.');
         }
 
-        const client = new DynamoDBClient({
-            region,
-            credentials: {
-                accessKeyId,
-                secretAccessKey
-            }
+        const statusList = (Array.isArray(statuses) ? statuses : [statuses])
+            .map((v) => Number(v))
+            .filter((v) => Number.isFinite(v));
+
+        if (statusList.length === 0) {
+            throw new Error('조회할 scanner_status 값이 올바르지 않습니다.');
+        }
+
+        const docClient = getDocClient();
+        const exprValues = {};
+        const clauses = statusList.map((st, idx) => {
+            exprValues[`:sStr${idx}`] = String(st);
+            exprValues[`:sNum${idx}`] = st;
+            return `(scanner_status = :sStr${idx} OR scanner_status = :sNum${idx})`;
         });
-        const docClient = DynamoDBDocumentClient.from(client);
+        const filterExpression = clauses.join(' OR ');
 
-        // 문자열('0')과 숫자(0) 모두 매칭되도록 필터 설정
-        const response = await docClient.send(new ScanCommand({
-            TableName: tableName,
-            FilterExpression: 'sandbox_status = :statusStr OR sandbox_status = :statusNum',
-            ExpressionAttributeValues: {
-                ':statusStr': String(status),
-                ':statusNum': Number(status)
+        const items = [];
+        const nowSec = Math.floor(Date.now() / 1000);
+        let lastEvaluatedKey;
+
+        do {
+            const response = await docClient.send(new ScanCommand({
+                TableName: tableName,
+                FilterExpression: filterExpression,
+                ExpressionAttributeValues: exprValues,
+                ...(lastEvaluatedKey ? { ExclusiveStartKey: lastEvaluatedKey } : {})
+            }));
+
+            for (const item of response.Items ?? []) {
+                // 만료된 게스트 작업(TTL 경과)은 무시
+                if (item?.ttl !== undefined && nowSec > Number(item.ttl)) {
+                    continue;
+                }
+                items.push(item);
             }
-        }));
 
-        const items = response.Items ?? [];
+            lastEvaluatedKey = response.LastEvaluatedKey;
+        } while (lastEvaluatedKey);
+
+        // 먼저 등록된 작업부터 순차 처리 (FIFO)
+        items.sort((a, b) => Number(a.created_at ?? 0) - Number(b.created_at ?? 0));
 
         return {
             result: true,
@@ -48,11 +59,9 @@ export async function readDynamo(status = 0, all = false) {
         };
     }
     catch (error) {
-        // DynamoDB 조회 중 에러인 경우
         return {
             result: false,
             data: error.message
         };
     }
 }
-

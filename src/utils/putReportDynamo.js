@@ -1,15 +1,8 @@
-import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb';
-import dotenv from 'dotenv';
+import { PutCommand } from '@aws-sdk/lib-dynamodb';
 import fs from 'fs/promises';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import zlib from 'zlib';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-dotenv.config({ path: path.resolve(__dirname, '../../.env'), quiet: true });
+import { config, getDocClient } from '../config.js';
 
 // DynamoDB 단일 항목 최대 제한(400KB) 대비 안전 여유치
 const MAX_GZIP_BYTES = 385 * 1024;
@@ -92,11 +85,11 @@ function compressReport(reportData) {
     return gzipJson(minimal);
 }
 
-// 정규화된 JSON 보고서(객체 또는 파일 경로)를 gzip 압축해 DynamoDB gachon-p-project-sca-report 테이블에 저장
-export async function putReportDynamo(sandboxUuid, reportOrFilePath, options = {}) {
+// 정규화된 JSON 보고서(객체 또는 파일 경로)를 gzip 압축해 DynamoDB autosca-scanner-report 테이블에 저장
+export async function putReportDynamo(scannerUuid, reportOrFilePath, options = {}) {
     try {
-        if (sandboxUuid === undefined || sandboxUuid === null || String(sandboxUuid).trim() === '') {
-            throw new Error('저장할 대상의 sandbox_uuid 값이 비어있습니다.');
+        if (scannerUuid === undefined || scannerUuid === null || String(scannerUuid).trim() === '') {
+            throw new Error('저장할 대상의 scanner_uuid 값이 비어있습니다.');
         }
 
         let reportData = reportOrFilePath;
@@ -110,29 +103,17 @@ export async function putReportDynamo(sandboxUuid, reportOrFilePath, options = {
             throw new Error('DynamoDB 에 저장할 보고서 JSON 데이터가 올바르지 않습니다.');
         }
 
-        const accessKeyId = process.env.AWS_ACCESS_KEY_ID?.trim();
-        const secretAccessKey = process.env.AWS_SECRET_ACCESS_KEY?.trim();
-        const region = process.env.AWS_REGION?.trim();
-        const tableName = process.env.DYNAMO_DB_TABLE_REPORT?.trim() || 'gachon-p-project-sca-report';
-
-        if (!accessKeyId || !secretAccessKey || !region) {
-            throw new Error('AWS DynamoDB 환경변수(AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION)가 설정되지 않았습니다.');
+        const tableName = config.tables.scannerReport;
+        if (!tableName) {
+            throw new Error('DynamoDB 보고서 테이블명(DYNAMO_DB_TABLE_SCANNER_REPORT)이 설정되지 않았습니다.');
         }
 
-        const client = new DynamoDBClient({
-            region,
-            credentials: {
-                accessKeyId,
-                secretAccessKey
-            }
-        });
-        const docClient = DynamoDBDocumentClient.from(client);
-
-        const uuidStr = String(sandboxUuid).trim();
+        const docClient = getDocClient();
+        const uuidStr = String(scannerUuid).trim();
         const compressedReport = compressReport(reportData);
         const rawTtl = Number(options?.ttl);
         const item = {
-            sandbox_uuid: uuidStr,
+            scanner_uuid: uuidStr,
             report: compressedReport
         };
         if (Number.isInteger(rawTtl) && rawTtl > 0) {

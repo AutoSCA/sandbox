@@ -1,42 +1,23 @@
-import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, UpdateCommand } from '@aws-sdk/lib-dynamodb';
-import dotenv from 'dotenv';
-import path from 'path';
-import { fileURLToPath } from 'url';
+import { UpdateCommand } from '@aws-sdk/lib-dynamodb';
+import { config, getDocClient } from '../config.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-dotenv.config({ path: path.resolve(__dirname, '../../.env'), quiet: true });
-
-// DynamoDB 테이블에서 특정 sandbox_uuid 행의 sandbox_status(및 선택적 completed_at) 값을 변경
-export async function updateDynamo(sandboxUuid, status, options = {}) {
+// DynamoDB 스캐너 테이블에서 특정 scanner_uuid 행의 scanner_status(및 선택적 completed_at) 값을 변경
+export async function updateDynamo(scannerUuid, status, options = {}) {
     try {
-        if (sandboxUuid === undefined || sandboxUuid === null || String(sandboxUuid).trim() === '') {
-            throw new Error('변경할 대상의 sandbox_uuid 값이 비어있습니다.');
+        if (scannerUuid === undefined || scannerUuid === null || String(scannerUuid).trim() === '') {
+            throw new Error('변경할 대상의 scanner_uuid 값이 비어있습니다.');
         }
 
         if (status === undefined || status === null || String(status).trim() === '') {
-            throw new Error('변경할 sandbox_status 값이 비어있습니다.');
+            throw new Error('변경할 scanner_status 값이 비어있습니다.');
         }
 
-        const accessKeyId = process.env.AWS_ACCESS_KEY_ID?.trim();
-        const secretAccessKey = process.env.AWS_SECRET_ACCESS_KEY?.trim();
-        const region = process.env.AWS_REGION?.trim();
-        const tableName = process.env.DYNAMO_DB_TABLE_SANDBOX?.trim();
-
-        if (!accessKeyId || !secretAccessKey || !region || !tableName) {
-            throw new Error('AWS DynamoDB 환경변수(AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION, DYNAMO_DB_TABLE_SANDBOX)가 설정되지 않았습니다.');
+        const tableName = config.tables.scanner;
+        if (!tableName) {
+            throw new Error('DynamoDB 스캐너 테이블명(DYNAMO_DB_TABLE_SCANNER)이 설정되지 않았습니다.');
         }
 
-        const client = new DynamoDBClient({
-            region,
-            credentials: {
-                accessKeyId,
-                secretAccessKey
-            }
-        });
-        const docClient = DynamoDBDocumentClient.from(client);
+        const docClient = getDocClient();
 
         let completedAt = null;
         if (options?.completedAt === true) {
@@ -57,8 +38,8 @@ export async function updateDynamo(sandboxUuid, status, options = {}) {
         }
 
         const updateExpression = completedAt !== null
-            ? 'SET sandbox_status = :status, completed_at = :completedAt'
-            : 'SET sandbox_status = :status';
+            ? 'SET scanner_status = :status, completed_at = :completedAt'
+            : 'SET scanner_status = :status';
 
         const expressionAttributeValues = completedAt !== null
             ? {
@@ -72,7 +53,7 @@ export async function updateDynamo(sandboxUuid, status, options = {}) {
         const response = await docClient.send(new UpdateCommand({
             TableName: tableName,
             Key: {
-                sandbox_uuid: String(sandboxUuid)
+                scanner_uuid: String(scannerUuid)
             },
             UpdateExpression: updateExpression,
             ExpressionAttributeValues: expressionAttributeValues,
@@ -85,11 +66,9 @@ export async function updateDynamo(sandboxUuid, status, options = {}) {
         };
     }
     catch (error) {
-        // DynamoDB 상태 변경 중 에러인 경우
         return {
             result: false,
             data: error.message
         };
     }
 }
-

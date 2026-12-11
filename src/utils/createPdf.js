@@ -2372,26 +2372,53 @@ function drawPageFooters(r) {
     }
 }
 
+function formatReportDateTime(value) {
+    let ms = null;
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+        ms = value < 1e12 ? value * 1000 : value;
+    } else if (typeof value === 'string' && value.trim()) {
+        const trimmed = value.trim();
+        if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+            const num = Number(trimmed);
+            if (Number.isFinite(num) && num > 0) {
+                ms = num < 1e12 ? num * 1000 : num;
+            }
+        } else {
+            const parsed = Date.parse(trimmed);
+            if (!Number.isNaN(parsed)) ms = parsed;
+        }
+    }
+    const date = new Date(ms ?? Date.now());
+    return new Intl.DateTimeFormat('ko-KR', {
+        timeZone: 'Asia/Seoul',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: 'numeric',
+        minute: '2-digit',
+        hour12: true
+    }).format(date);
+}
+
 /* =========================================================================
    진입점: normalizeResult JSON -> AutoSCA Kumo PDF 보고서 파일
    ========================================================================= */
 export async function createPdf(normalizedJsonPath, savePath, target) {
+    const pdfPath = path.resolve(savePath);
+    const tmpPdfPath = `${pdfPath}.tmp-${process.pid}-${Date.now()}`;
+
     try {
         const data = JSON.parse(await fsp.readFile(normalizedJsonPath, 'utf-8'));
         if (!Array.isArray(data?.vulnerabilities)) {
             throw new Error('정리된 결과(normalizeResult) 형식의 JSON 이 아닙니다.');
         }
 
-        const pdfPath = path.resolve(savePath);
         await fsp.mkdir(path.dirname(pdfPath), { recursive: true });
-        await fsp.rm(pdfPath, { force: true });
+        await fsp.rm(tmpPdfPath, { force: true });
 
         const targetSource = target ?? data.target?.source ?? null;
         const targetName = formatTargetName(targetSource);
-        const generatedAt = new Date(data.generatedAt).toLocaleString('ko-KR', {
-            year: 'numeric', month: '2-digit', day: '2-digit',
-            hour: '2-digit', minute: '2-digit'
-        });
+        const generatedAt = formatReportDateTime(data.generatedAt);
 
         const [fonts, avatarBuf] = await Promise.all([
             loadFonts(),
@@ -2408,7 +2435,7 @@ export async function createPdf(normalizedJsonPath, savePath, target) {
         });
         for (const [key, buffer] of Object.entries(fonts)) doc.registerFont(key, buffer);
 
-        const out = fs.createWriteStream(pdfPath);
+        const out = fs.createWriteStream(tmpPdfPath);
         const finished = new Promise((resolve, reject) => {
             out.on('finish', resolve);
             out.on('error', reject);
@@ -2425,8 +2452,10 @@ export async function createPdf(normalizedJsonPath, savePath, target) {
         doc.end();
         await finished;
 
-        const stat = await fsp.stat(pdfPath).catch(() => null);
+        const stat = await fsp.stat(tmpPdfPath).catch(() => null);
         if (!stat || stat.size === 0) throw new Error('PDF 파일이 생성되지 않았습니다.');
+
+        await fsp.rename(tmpPdfPath, pdfPath);
 
         return {
             result: true,
@@ -2434,6 +2463,7 @@ export async function createPdf(normalizedJsonPath, savePath, target) {
         };
     }
     catch (error) {
+        await fsp.rm(tmpPdfPath, { force: true }).catch(() => {});
         return {
             result: false,
             data: error.message

@@ -79,7 +79,7 @@ const SCANNERS = [
 
 function buildGitHubHeaders() {
     const headers = {
-        'User-Agent': 'AutoSCA-Sandbox-Installer',
+        'User-Agent': 'AutoSCA-Scanner-Installer',
         Accept: 'application/vnd.github+json',
     };
     const token = (process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '').trim();
@@ -103,7 +103,7 @@ function formatMB(bytes) {
 }
 
 async function downloadToFile(url, destPath, label) {
-    const res = await fetch(url, { headers: { 'User-Agent': 'AutoSCA-Sandbox-Installer' }, redirect: 'follow' });
+    const res = await fetch(url, { headers: { 'User-Agent': 'AutoSCA-Scanner-Installer' }, redirect: 'follow' });
     if (!res.ok || !res.body) {
         throw new Error(`다운로드 실패 (${label}, HTTP ${res.status})`);
     }
