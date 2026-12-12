@@ -599,19 +599,61 @@ function resolveDependencyFromTrivy(graphs, vuln) {
     return null;
 }
 
-// 같은 패키지(이름+버전)에서 취약점 ID(CVE, GHSA 등)가 하나라도 겹치면 동일한 취약점으로 병합
+function normalizeVersionForKey(version) {
+    return String(version ?? '').trim().replace(/^v(?=\d)/i, '').toLowerCase();
+}
+
+// 스캐너 간 Maven 패키지명 차이(Trivy/OSV: groupId:artifactId vs Grype: artifactId 단독)를 정규화하는 맵 구성
+function buildMavenCanonicalNameMap(findings) {
+    const candidates = new Map();
+    for (const finding of findings) {
+        if (normalizeEcosystemFamily(finding?.package?.ecosystem) !== 'maven') continue;
+        const name = String(finding?.package?.name ?? '').trim();
+        if (!name.includes(':')) continue;
+        const artifact = name.split(':').slice(1).join(':').trim().toLowerCase();
+        if (!artifact) continue;
+        if (!candidates.has(artifact)) {
+            candidates.set(artifact, new Set());
+        }
+        candidates.get(artifact).add(name);
+    }
+
+    const map = new Map();
+    for (const [artifact, fullNames] of candidates.entries()) {
+        if (fullNames.size === 1) {
+            map.set(artifact, [...fullNames][0]);
+        }
+    }
+    return map;
+}
+
+// 같은 패키지(생태계 패밀리 + 정규화 이름 + 버전)에서 취약점 ID(CVE, GHSA 등)가 하나라도 겹치면 동일한 취약점으로 병합
 function mergeFindings(findings) {
     const merged = [];
     const index = new Map();
+    const mavenCanonicalMap = buildMavenCanonicalNameMap(findings);
 
     for (const finding of findings) {
-        const packageKey = `${finding.package.ecosystem}|${finding.package.name.toLowerCase()}@${finding.package.version}`;
+        const ecoFamily = normalizeEcosystemFamily(finding.package.ecosystem);
+        const rawPkgName = String(finding.package.name ?? '').trim();
+        const resolvedPkgName =
+            ecoFamily === 'maven' && !rawPkgName.includes(':')
+                ? (mavenCanonicalMap.get(rawPkgName.toLowerCase()) ?? rawPkgName)
+                : rawPkgName;
+
+        const canonName = canonicalPkgName(resolvedPkgName, ecoFamily);
+        const canonVersion = normalizeVersionForKey(finding.package.version);
+        const packageKey = `${ecoFamily}|${canonName}@${canonVersion}`;
         const found = finding.ids.map((id) => index.get(`${packageKey}|${id}`)).find(Boolean);
 
         if (!found) {
+            const pkg = resolvedPkgName !== rawPkgName
+                ? { ...finding.package, name: resolvedPkgName }
+                : { ...finding.package };
+
             const entry = {
                 ids: new Set(finding.ids),
-                package: finding.package,
+                package: pkg,
                 severity: finding.severity,
                 cvssScore: finding.cvssScore,
                 fixedVersions: new Set(finding.fixedVersions),
@@ -629,7 +671,10 @@ function mergeFindings(findings) {
             continue;
         }
 
-        // 이미 있는 취약점이면 정보를 합침 (심각도/점수는 가장 높은 값 기준)
+        // 이미 있는 취약점이면 정보를 합침 (심각도/점수는 가장 높은 값 기준, Maven은 groupId:artifactId 우선 유지)
+        if (ecoFamily === 'maven' && resolvedPkgName.includes(':') && !String(found.package.name ?? '').includes(':')) {
+            found.package = { ...found.package, name: resolvedPkgName };
+        }
         finding.ids.forEach((id) => {
             found.ids.add(id);
             index.set(`${packageKey}|${id}`, found);
